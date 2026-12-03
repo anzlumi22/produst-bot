@@ -22,6 +22,7 @@ from Cogs.paypay import (
 # --- 設定・定数 ---
 SETTINGS_FILE = "vending_settings.json"
 SMM_API_URL = "https://smmjp.com/api/v2"
+PRODUCTS_PER_PAGE = 25
 
 
 # ↓自分に合わせて好きに変更する↓
@@ -229,6 +230,7 @@ def load_settings():
             data.setdefault("guilds", {})
             data.setdefault("services", {})
             data.setdefault("kinds", {})
+            data.setdefault("panels", [])
             data.setdefault("maintenance", False)
             data.setdefault("admin_stats", {"total_revenue": 0, "total_cost": 0})
             for cat in SNS_CONFIG.keys():
@@ -241,6 +243,7 @@ def load_settings():
         "guilds": {},
         "services": {},
         "kinds": default_kinds,
+        "panels": [],
         "maintenance": False,
         "admin_stats": {"total_revenue": 0, "total_cost": 0},
     }
@@ -249,6 +252,55 @@ def load_settings():
 def save_settings(data):
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
+
+
+def _register_vending_panel_message(channel_id: int, message_id: int):
+    settings = load_settings()
+    panels = settings.setdefault("panels", [])
+    key = f"{channel_id}:{message_id}"
+    filtered = [p for p in panels if f"{p.get('channel_id')}:{p.get('message_id')}" != key]
+    filtered.append({"channel_id": int(channel_id), "message_id": int(message_id)})
+    settings["panels"] = filtered[-50:]
+    save_settings(settings)
+
+
+async def refresh_all_vending_panels(bot: commands.Bot | None, settings: dict):
+    """設置済みのフォロ爆自販機パネルを最新の最安価格などに更新する"""
+    if not bot:
+        return
+    panels = settings.get("panels", [])
+    if not isinstance(panels, list) or not panels:
+        return
+
+    layout = create_unified_vending_panel(settings.get("services", {}), settings.get("kinds", {}), bot=bot)
+    valid_panels = []
+    changed = False
+
+    for entry in panels:
+        ch_id = entry.get("channel_id")
+        msg_id = entry.get("message_id")
+        if not ch_id or not msg_id:
+            continue
+        channel = bot.get_channel(int(ch_id))
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(ch_id))
+            except Exception:
+                valid_panels.append(entry)
+                continue
+        try:
+            msg = await channel.fetch_message(int(msg_id))
+            await msg.edit(view=layout)
+            valid_panels.append(entry)
+        except discord.NotFound:
+            changed = True
+        except Exception as e:
+            logger.warning("フォロ爆パネル更新エラー (%s/%s): %s", ch_id, msg_id, e)
+            valid_panels.append(entry)
+
+    if changed:
+        settings["panels"] = valid_panels
+        save_settings(settings)
 
 
 def _get_category_kinds(category: str, settings: dict | None = None) -> list[str]:
@@ -538,7 +590,6 @@ class PayPayInputModal(ui.Modal, title="最終決済"):
                     settings["guilds"][gid]["balance"] = settings["guilds"][gid].get("balance", 0) + reward
                     settings["guilds"][gid]["total_sales"] = settings["guilds"][gid].get("total_sales", 0) + self.total_price
 
-                # 実コスト（1個単価 × 数量）
                 actual_cost = math.ceil(_unit_price(self.info) * self.quantity)
                 settings["admin_stats"]["total_revenue"] += self.total_price
                 settings["admin_stats"]["total_cost"] += actual_cost
@@ -684,12 +735,22 @@ def create_product_select_panel(
     guaranteed: bool,
     matched_services: dict,
     bot: commands.Bot | None = None,
+    page: int = 0,
 ) -> ui.LayoutView:
     g_label = "✅ 保証あり" if guaranteed else "❌ 保証なし"
+    items = list(matched_services.items())
+    total_count = len(items)
+    total_pages = max(1, math.ceil(total_count / PRODUCTS_PER_PAGE))
+    current_page = max(0, min(page, total_pages - 1))
+
+    start_idx = current_page * PRODUCTS_PER_PAGE
+    end_idx = start_idx + PRODUCTS_PER_PAGE
+    page_items = items[start_idx:end_idx]
+
     lines = [
         f"• **{s['name']}** — `{_format_price_per_piece(s)}` "
         f"(最小 {s.get('min', 100):,} 〜 最大 {s.get('max', 1000000):,})"
-        for s in matched_services.values()
+        for _, s in page_items
     ]
 
     options = [
@@ -698,7 +759,7 @@ def create_product_select_panel(
             value=k[:100],
             description=f"{_format_price_per_piece(s)} (最小{s.get('min', 100):,}〜)"[:100],
         )
-        for k, s in list(matched_services.items())[:25]
+        for k, s in page_items
     ]
     select = ui.Select(placeholder="購入する商品を選択してください", options=options)
 
@@ -719,13 +780,41 @@ def create_product_select_panel(
         await interaction.response.edit_message(view=panel)
 
     back_btn.callback = on_back
+    nav_row = [back_btn]
+
+    if total_pages > 1 and current_page < total_pages - 1:
+        next_btn = ui.Button(label="次のページ", style=discord.ButtonStyle.primary, emoji="▶️")
+
+        async def on_next_page(interaction: discord.Interaction):
+            latest_services = load_settings().get("services", matched_services)
+            latest_matched = {
+                k: s
+                for k, s in latest_services.items()
+                if s.get("category") == category
+                and _detect_kind(s) == kind
+                and _detect_guarantee(s) is guaranteed
+            }
+            panel = create_product_select_panel(
+                category,
+                kind,
+                guaranteed,
+                latest_matched or matched_services,
+                bot=bot,
+                page=current_page + 1,
+            )
+            await interaction.response.edit_message(view=panel)
+
+        next_btn.callback = on_next_page
+        nav_row.append(next_btn)
+
+    page_info = f"（全{total_count}件 / {current_page + 1}/{total_pages}ページ）" if total_pages > 1 else f"（全{total_count}件）"
 
     layout, _ = build_v2_panel(
         blocks=[
-            f"## {category} / {kind}（{g_label}）",
+            f"## {category} / {kind}（{g_label}）{page_info}",
             "商品を選択すると、数量とURLの入力画面が開きます。\n\n" + ("\n".join(lines) if lines else "商品なし"),
         ],
-        rows=[[select], [back_btn]],
+        rows=[[select], nav_row],
         accent_color=0x2ECC71 if guaranteed else 0xE74C3C,
     )
     return layout
@@ -765,7 +854,7 @@ def create_guarantee_select_panel(
                 f"❌ **{category} / {kind}** の「{g_text}」商品は現在登録されていません。",
                 ephemeral=True,
             )
-        panel = create_product_select_panel(category, kind, guaranteed, matched, bot=bot)
+        panel = create_product_select_panel(category, kind, guaranteed, matched, bot=bot, page=0)
         await interaction.response.edit_message(view=panel)
 
     async def on_yes(interaction: discord.Interaction):
@@ -810,11 +899,12 @@ def create_kind_select_panel(
     options = []
     for k in all_kinds[:25]:
         k_services = [s for s in cat_services if _detect_kind(s) == k]
+        count = len(k_services)
         if k_services:
             min_service = min(k_services, key=lambda s: _unit_price(s))
-            desc = f"最安 {_format_price_per_piece(min_service)}"
+            desc = f"最安 {_format_price_per_piece(min_service)} ({count}個)"
         else:
-            desc = "最安 xx/個〜"
+            desc = f"最安 xx/個〜 ({count}個)"
         options.append(discord.SelectOption(label=k[:100], value=k[:100], description=desc[:100]))
 
     select = ui.Select(placeholder=f"{category} の種類を選択してください", options=options)
@@ -924,7 +1014,7 @@ def create_unified_vending_panel(
     return layout
 
 
-# --- 永続ビュー再登録ヘルパー ---
+# --- 永続ビュー＆設置パネル更新ヘルパー ---
 def _refresh_persistent_vending_view(client: discord.Client, settings: dict, bot: commands.Bot | None):
     try:
         panel = create_unified_vending_panel(settings.get("services", {}), settings.get("kinds", {}), bot=bot)
@@ -977,6 +1067,7 @@ def create_delete_product_panel(services: dict, bot: commands.Bot | None = None)
             removed = svc.pop(selected_key)
             save_settings(s)
             _refresh_persistent_vending_view(inter.client, s, bot)
+            await refresh_all_vending_panels(bot or inter.client, s)
 
             layout_ok, _ = build_v2_panel(
                 blocks=[
@@ -1083,6 +1174,7 @@ class VendingCog(commands.Cog):
         if kind_clean not in cat_kinds:
             cat_kinds.append(kind_clean)
             save_settings(settings)
+            await refresh_all_vending_panels(self.bot, settings)
 
         await interaction.response.send_message(f"✅ `{category.value}` に種類 **`{kind_clean}`** を追加しました。", ephemeral=True)
 
@@ -1136,6 +1228,7 @@ class VendingCog(commands.Cog):
         save_settings(settings)
 
         _refresh_persistent_vending_view(interaction.client, settings, self.bot)
+        await refresh_all_vending_panels(self.bot, settings)
 
         g_label = "保証あり" if is_guaranteed else "保証なし"
         price_disp = f"¥{price:,.2f}" if not float(price).is_integer() else f"¥{int(price):,}"
@@ -1152,8 +1245,7 @@ class VendingCog(commands.Cog):
         layout = create_delete_product_panel(settings.get("services", {}), bot=self.bot)
         await interaction.response.send_message(view=layout, ephemeral=True)
 
-    @app_commands.command(name="フォロ爆paypayログイン", description=f"{ADMIN_LABEL}PayPayにログインします")
-    @is_admin()
+    # スラッシュコマンドには登録しない内部メソッドとして残す
     async def paypay_login(self, interaction: discord.Interaction, phone: str, password: str):
         set_uuid = str(uuid.uuid4())
         result = await paypayu.login(phone, password, set_uuid)
@@ -1194,8 +1286,7 @@ class VendingCog(commands.Cog):
         except Exception:
             view.message = None
 
-    @app_commands.command(name="フォロ爆paypayログアウト", description=f"{ADMIN_LABEL}PayPay情報を削除します")
-    @is_admin()
+    # スラッシュコマンドには登録しない内部メソッドとして残す
     async def paypay_logout(self, interaction: discord.Interaction):
         data = load_paypay_data()
         if str(ADMIN_USER_ID) in data:
@@ -1247,6 +1338,12 @@ class VendingCog(commands.Cog):
         layout = create_unified_vending_panel(settings.get("services", {}), settings.get("kinds", {}), bot=self.bot)
         self.bot.add_view(layout)
         await interaction.response.send_message(view=layout)
+        try:
+            sent_msg = await interaction.original_response()
+            if sent_msg and interaction.channel:
+                _register_vending_panel_message(interaction.channel.id, sent_msg.id)
+        except Exception:
+            pass
 
     @app_commands.command(name="実績送信チャンネル", description="《鯖主用》実績送信先チャンネルを設定します")
     @is_guild_owner()
@@ -1270,7 +1367,6 @@ class VendingCog(commands.Cog):
     @delete_service.error
     @log_set.error
     @panel.error
-    @paypay_login.error
     @reward_reset.error
     @reward_panel.error
     async def generic_error_handler(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
